@@ -37,6 +37,10 @@ INK, INK2, MUT = "#16182b", "#4a4f5c", "#8a8984"
 GRID = "#dedcd4"
 FIRE = "#c25a1f"      # thermal / the new signal
 MODEL = "#2a78d6"     # the deployed allocation
+LANDUSE = "#a03a8f"   # the pre-war land-use signal -- the finding
+# Palette validated against the light surface: lightness band, chroma floor,
+# CVD separation (worst adjacent dE 11.7 deutan), normal-vision floor and
+# contrast all pass for MODEL/LANDUSE/FIRE. MUT is de-emphasis, not a series.
 ACCENT = "#8b1a2b"
 FOOT = "dronespredictions.net  ·  github.com/connormmc777/ukraine-drone-forecast"
 
@@ -59,6 +63,43 @@ def model_skill() -> dict:
         "lo": obs["observation_date"].min().date(),
         "hi": obs["observation_date"].max().date(),
     }
+
+
+def measure() -> pd.DataFrame:
+    """Every signal in the comparison, scored live against observations.
+
+    Nothing on the result slides is transcribed. If the committed CSVs
+    change, the slides change with them."""
+    obs = pd.read_csv(DATA / "observations.csv", parse_dates=["observation_date"])
+    wk = pd.read_csv(DATA / "firms_scored_window.csv")
+    base = pd.read_csv(DATA / "firms_baseline.csv")
+    ah = pd.read_csv(DATA / "firms_scored_allhours.csv")
+    mod = pd.read_csv(DATA / "updated_forecast.csv")
+    feat = pd.read_csv(DATA / "oblast_features.csv")
+    o = obs.groupby("oblast")["observed_drones"].sum()
+    weeks = sorted(wk["week"].unique())
+
+    rows = [
+        ("Deployed model allocation", mod.groupby("oblast")["share"].sum(), MODEL),
+        ("Raw thermal count\n(no corrections)",
+         wk.groupby("oblast")["detections"].sum(), MUT),
+        ("Pre-war thermal only\n2017–21, before the invasion",
+         base[base["week"].isin(weeks)].groupby("oblast")["baseline_mean"].sum(),
+         LANDUSE),
+        ("Thermal excess, all-hours", ah.groupby("oblast")["excess"].sum(), MUT),
+        ("Thermal excess, night-only\nthe pre-registered test",
+         wk.groupby("oblast")["excess"].sum(), FIRE),
+        ("Population", feat.set_index("oblast")["pop"], MUT),
+    ]
+    recs = []
+    for name, series, col in rows:
+        j = pd.concat([o.rename("o"), series.rename("s")], axis=1,
+                      join="inner").dropna()
+        recs.append({"name": name, "color": col,
+                     "spearman": float(j.corr(method="spearman").iloc[0, 1]),
+                     "pearson": float(j.corr().iloc[0, 1]),
+                     "n": int(len(j))})
+    return pd.DataFrame(recs).sort_values("spearman").reset_index(drop=True)
 
 
 def new_slide():
@@ -256,11 +297,119 @@ def slide_rule(sk: dict):
              fontsize=11.8, color=INK2, va="top", linespacing=1.55)
 
     card(fig, 0.065, 0.082, 0.87, 0.068)
-    fig.text(0.5, 0.133, "Pipeline built and self-tested.",
+    fig.text(0.5, 0.133, "That rule was published before the pull.",
              fontsize=14, fontweight="bold", color=INK, ha="center", va="top")
-    fig.text(0.5, 0.104, "The result is pending one free API key.",
+    fig.text(0.5, 0.104, "Then the data came back. Next slide.",
              fontsize=13, color=ACCENT, ha="center", va="top")
     save(fig, "69_thermal_rule.png")
+
+
+# ------------------------------------------------------------------ slide 70
+def slide_result(t: pd.DataFrame):
+    fig = new_slide()
+    chrome(fig, "the result", "It failed — and the\nway it failed is\nthe finding",
+           hsize=33, hy=0.912)
+
+    test = t[t["name"].str.contains("night-only")].iloc[0]
+    pre = t[t["name"].str.startswith("Pre-war")].iloc[0]
+
+    fig.text(0.065, 0.735,
+             f"Night-only thermal excess ranks the oblasts at "
+             f"{test['spearman']:.3f}.\n"
+             f"The threshold, published first, was 0.60.",
+             fontsize=12.8, color=INK2, va="top", linespacing=1.6)
+
+    ax = fig.add_axes([0.345, 0.352, 0.575, 0.330])
+    ax.set_facecolor(BG)
+    y = range(len(t))
+    ax.barh(list(y), t["spearman"], color=list(t["color"]), height=0.6)
+    ax.axvline(0.60, color=ACCENT, lw=1.6, ls="--", zorder=2)
+    # The dashed threshold crosses three of the value labels. Each label
+    # carries a surface-coloured halo so the number stays readable where
+    # the line passes behind it.
+    for i, (v, c) in enumerate(zip(t["spearman"], t["color"])):
+        ax.text(v + 0.014, i, f"{v:.3f}", va="center", fontsize=13,
+                fontweight="bold", color=c, zorder=6,
+                bbox=dict(facecolor=BG, edgecolor="none", pad=1.4))
+    ax.text(0.60, len(t) - 0.28, " 0.60 threshold", color=ACCENT,
+            fontsize=10.5, fontweight="bold", va="center", zorder=6,
+            bbox=dict(facecolor=BG, edgecolor="none", pad=1.2))
+    ax.set_yticks(list(y))
+    ax.set_yticklabels(t["name"], fontsize=9.8, color=INK2, linespacing=1.3)
+    ax.set_xlim(0, 1.0)
+    ax.set_xticks([0, 0.25, 0.5, 0.75, 1.0])
+    ax.grid(True, axis="x", color=GRID, lw=0.9)
+    ax.set_axisbelow(True)
+    for sp in ("top", "right", "left"):
+        ax.spines[sp].set_visible(False)
+    ax.spines["bottom"].set_color(GRID)
+    ax.tick_params(axis="x", colors=INK2, labelsize=10)
+    ax.tick_params(axis="y", length=0)
+    ax.set_xlabel("rank correlation with where drones actually landed",
+                  color=INK2, fontsize=10.5)
+
+    card(fig, 0.065, 0.100, 0.87, 0.150)
+    fig.text(0.095, 0.232, "THE LINE THAT MATTERS", fontsize=10.5,
+             fontweight="bold", color=ACCENT, va="top")
+    fig.text(0.095, 0.200,
+             f"Fire detections from 2017–21 — years before the invasion —\n"
+             f"rank the oblasts at {pre['spearman']:.3f}, BETTER than the corrected\n"
+             f"war-time signal at {test['spearman']:.3f}.",
+             fontsize=12.2, color=INK, va="top", linespacing=1.52,
+             fontweight="bold")
+    fig.text(0.095, 0.130,
+             "A signal recorded before any of these strikes happened "
+             "'predicts'\nthem better than one recorded during them.",
+             fontsize=11.4, color=INK2, va="top", linespacing=1.5)
+    save(fig, "70_thermal_result.png")
+
+
+# ------------------------------------------------------------------ slide 71
+def slide_verdict(t: pd.DataFrame):
+    fig = new_slide()
+    chrome(fig, "what it means", "The corrections worked.\nThat is why the\nnumber fell", hsize=32, hy=0.912)
+
+    fig.text(0.065, 0.725,
+             "Ukraine's fires and Russia's targets are both concentrated where\n"
+             "the industry, the farmland and the infrastructure are. A raw count\n"
+             "inherits most of its skill from static geography — so stripping the\n"
+             "geography out takes the skill with it. The geography WAS the skill.",
+             fontsize=12.4, color=INK2, va="top", linespacing=1.6)
+
+    card(fig, 0.065, 0.400, 0.87, 0.198)
+    fig.text(0.095, 0.580, "THE FOUR FALSIFIERS, PUBLISHED IN ADVANCE",
+             fontsize=10.5, fontweight="bold", color=ACCENT, va="top")
+    # Outcome colour is a status, so it must not borrow a series hue.
+    # Each row also carries the word, so the state is never colour-alone.
+    rows = [("Excess is just land use", "0.348", "passed", INK2),
+            ("Raw count is just land use", "0.650", "FIRED", ACCENT),
+            ("Excess loses to population", "0.210", "passed", INK2),
+            ("Night filter is an artefact", "gap 0.102", "FIRED", ACCENT)]
+    y = 0.542
+    for label, val, outcome, col in rows:
+        fig.text(0.105, y, label, fontsize=11.4, color=INK, va="top")
+        fig.text(0.545, y, val, fontsize=11.4, color=INK2, va="top")
+        fig.text(0.730, y, outcome, fontsize=11.4, fontweight="bold",
+                 color=col, va="top")
+        y -= 0.036
+
+    fig.text(0.065, 0.368,
+             "And one nobody predicted:",
+             fontsize=12.4, color=INK, va="top", fontweight="bold")
+    fig.text(0.065, 0.332,
+             "The model's worst flaw is its distance bias. Thermal excess tracks\n"
+             "distance from the border at −0.52; real strikes track it at −0.88.\n"
+             "The signal has a WEAKER distance gradient than the error it was\n"
+             "recruited to fix — it would have pulled the allocation the wrong way.",
+             fontsize=11.6, color=INK2, va="top", linespacing=1.52)
+
+    card(fig, 0.065, 0.082, 0.87, 0.090)
+    fig.text(0.5, 0.144, "Not wired in. Published anyway.",
+             fontsize=15, fontweight="bold", color=INK, ha="center", va="top")
+    fig.text(0.5, 0.112,
+             "A threshold you only honour when it passes is not a threshold.",
+             fontsize=12.4, color=ACCENT, ha="center", va="top")
+    save(fig, "71_thermal_verdict.png")
 
 
 if __name__ == "__main__":
@@ -268,6 +417,13 @@ if __name__ == "__main__":
     print(f"measured from repo: pearson {sk['pearson']:.3f}, "
           f"spearman {sk['spearman']:.3f}, {sk['oblasts']} oblasts, "
           f"{sk['records']} records, {sk['drones']:,} drones")
+    t = measure()
+    print("\nmeasured live from the committed CSVs:")
+    for _, r in t.sort_values("spearman", ascending=False).iterrows():
+        print(f"  {r['name'][:44].replace(chr(10),' '):46s} "
+              f"spearman {r['spearman']:+.3f}  pearson {r['pearson']:+.3f}")
     slide_confound()
     slide_bar(sk)
     slide_rule(sk)
+    slide_result(t)
+    slide_verdict(t)

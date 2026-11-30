@@ -12,9 +12,11 @@ agriculture and the steel.
 - **Live page:** dronespredictions.net → 🔥 Thermal Signature
 - **Companion:** `concepts/model-diagnostics.md` (the error this attacks)
 - **Licence:** CC0 1.0 Universal
-- **Status:** method specified, pipeline built and self-tested, **test not yet
-  run on real data** — it needs a FIRMS MAP_KEY. The pass/fail threshold
-  below is published *before* the result, deliberately.
+- **Status:** **test run, 2026-11-30. The signal FAILED the pre-registered
+  threshold and is NOT wired into the forecast.** Night-only thermal excess
+  ranks the oblasts at Spearman 0.462 against 779 oblast-day records; the
+  deployed allocation scores 0.801 on the same data. The threshold in §5 was
+  published before the pull, and §9 reports the outcome against it.
 
 ---
 
@@ -108,8 +110,8 @@ how much actually landed on them?*
 
 | | Pearson | Spearman |
 |---|---|---|
-| Deployed oblast allocation | 0.637 | 0.801 |
-| FIRMS thermal excess | **pending a MAP_KEY** | **pending** |
+| Deployed oblast allocation | 0.637 | **0.801** |
+| FIRMS thermal excess (night-only) | 0.400 | **0.462** |
 
 **Spearman is the figure to read.** Pearson is dominated by Kyiv City and
 Kharkiv, which are extreme on both axes; rank correlation asks the question
@@ -197,15 +199,135 @@ python3 drone_app/firms_ingest.py --selftest
 # one-off: the 2017-2021 seasonal baseline and the persistent-source mask
 python3 drone_app/firms_ingest.py --map-key YOURKEY --baseline
 
-# the current window, scored against observations.csv
+# the scored window: the dates observations.csv covers, which is the only
+# window where a correlation against ground truth can be computed at all
+python3 drone_app/firms_ingest.py --map-key YOURKEY \
+    --war-from 2026-05-05 --war-to 2026-07-07 --out firms_scored_window.csv
+
+# the filter-artefact falsifier
+python3 drone_app/firms_ingest.py --map-key YOURKEY \
+    --war-from 2026-05-05 --war-to 2026-07-07 --all-hours \
+    --out firms_scored_allhours.csv
+
+# the rolling monitoring window (no ground truth overlap, so no score)
 python3 drone_app/firms_ingest.py --map-key YOURKEY --war-days 120
 ```
+
+`firms_baseline.csv`, `firms_persistent_cells.csv`,
+`firms_scored_window.csv` and `firms_scored_allhours.csv` are committed to
+this repository, so the table in §9 can be rechecked without a key and
+without repeating the 365-call baseline pull.
 
 API shape verified against `firms.modaps.eosdis.nasa.gov/api/area/` on
 2026-11-30: bounding boxes are `west,south,east,north`, `DAY_RANGE` is capped
 at 5 days per call, `*_SP` products serve the archive years and `*_NRT` the
 recent window. The CSV column list is not documented on that page, so the
 parser normalises whichever schema arrives rather than assuming one.
+
+
+## 9. The result, measured 2026-11-30
+
+Pulled with VIIRS_SNPP_SP over 5 May – 7 Jul 2026, the window
+`observations.csv` covers: 18,928 raw detections, 3,315 removed by the
+persistent-source mask, 2,567 outside Ukraine's oblasts, 178 oblast-weeks
+surviving. Scored against the same 779 oblast-day records as the deployed
+allocation, on the 24 oblasts present in both.
+
+| signal | Spearman | Pearson |
+|---|---|---|
+| **Deployed model allocation** | **0.801** | 0.637 |
+| Raw thermal count, no corrections applied | 0.662 | 0.430 |
+| **Pre-war thermal only, 2017–2021** | **0.597** | 0.267 |
+| Thermal excess, all-hours | 0.564 | 0.272 |
+| **Thermal excess, night-only — the pre-registered test** | **0.462** | 0.400 |
+| Population | 0.210 | 0.180 |
+
+**Verdict under the rule in §5: 0.462 is below 0.60. The confounds won.
+Report the negative result and do not wire it in.** That is what this
+document does, and the pipeline remains disconnected from the forecast.
+
+### The line that matters
+
+**Fire detections from 2017–2021 — years before the invasion — rank the
+oblasts at 0.597, better than the corrected war-time signal at 0.462.**
+
+A signal recorded before any of these strikes happened "predicts" them
+better than the signal recorded during them. That is the confound measured
+directly rather than argued about. Ukraine's fires and Russia's targets are
+both concentrated where the industry, the farmland and the infrastructure
+are, so a raw count inherits most of its apparent skill from static
+geography. The uncorrected count scores 0.662, and almost all of that is
+land use, not war.
+
+The corrections work, and that is precisely why the number falls. Removing
+the persistent sources, the daytime passes and the pre-war seasonal mean
+strips out the geography — and takes most of the apparent skill with it,
+because the geography *was* the skill. 0.662 → 0.462 is the price of
+honesty, and the 0.462 that survives is real but not competitive.
+
+### Falsifier outcomes
+
+The four falsifiers in §7, scored against what they predicted:
+
+| falsifier | threshold | measured | outcome |
+|---|---|---|---|
+| Excess is land use, not war | pre-war r > 0.5 | **0.348** | **passed** — corrections did their job |
+| Same test on the *raw* count | pre-war r > 0.5 | **0.650** | **fired** — the uncorrected count is land use |
+| Excess ranks no better than population | pop ≥ 0.462 | **0.210** | **passed** — excess beats population |
+| Night-only is a filter artefact | rankings diverge | **gap 0.102** | **fired, partially** |
+
+The third falsifier is the one to sit with. Night-only scores 0.462 and
+all-hours scores 0.564 — the two rankings still agree with each other at
+0.878, so the filter is not inventing a signal, but a 0.10 swing in skill
+from one defensible filter choice means the headline number is not stable
+to a decision made on reasoning rather than data. **Both numbers are below
+0.60, so the verdict is unchanged either way** — which is the only reason
+this is reportable rather than fatal.
+
+### A fourth finding, not predicted in advance
+
+The deployed model's worst flaw is a distance bias: it over-predicts far
+from the border and under-predicts near it. Thermal excess correlates with
+distance from the border at **−0.517**; actual strikes correlate at
+**−0.883**. The thermal signal has a *weaker* distance gradient than the
+strikes it would have to correct. So even blended at a low weight, it would
+have pulled the allocation in the wrong direction on exactly the error it
+was recruited to fix. This was not among the pre-registered falsifiers; it
+is recorded here because it is the most decisive argument against the
+method and it was found after the fact.
+
+### What this does not say
+
+It does not say FIRMS is useless for Ukraine. It says **oblast-level
+weekly thermal excess does not rank Ukrainian oblasts by drone-strike load
+better than a simple distance-and-target model already does.** Narrower
+uses are untouched by this result: confirming a specific reported strike,
+dating an ignition at a named facility, or measuring damage at a refinery.
+Those are point queries, where a detection is evidence about one place at
+one time and no spatial ranking is involved.
+
+Two routes might rescue the spatial version, neither attempted here: a
+much finer grid, where the aggregation does not average the war signal away
+into oblast totals, and an explicit land-use control — cropland fraction
+per cell — instead of a pre-war count that absorbs it.
+
+### Two bugs found while running this
+
+Both were introduced by me, both silently returned wrong answers rather
+than failing, and both are recorded because the same traps apply to anyone
+else building this:
+
+1. **Week-boundary filtering.** Selecting thermal weeks whose *start* fell
+   inside the observation window discarded the first partial week — the ISO
+   week holding 5 May 2026 starts 4 May. Moved the headline correlation by
+   0.12. Fixed to select weeks whose 7-day span *overlaps* the window.
+2. **Silent product gaps.** A FIRMS date outside a product's coverage
+   returns **zero rows, not an error** — indistinguishable from a quiet
+   week. Measured 2026-11-30: `VIIRS_SNPP_SP` served data to 2026-09-01 and
+   nothing after; `_NRT` served 2026-08-28 onward and nothing before. A
+   120-day pull from either product alone loses months of detections to
+   apparent silence. The pipeline now unions both products and prints each
+   one's actual coverage.
 
 ---
 

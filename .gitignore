@@ -40,10 +40,11 @@ deploy/my-secrets.yaml~
 .env.*
 !.env.example
 
-# FIRMS pulls are generated data, not source. Regenerate with
-# drone_app/firms_ingest.py; the _SYNTHETIC file is selftest output and
-# must never be mistaken for a measurement.
+# FIRMS. The seasonal baseline, the persistent-source mask and the two
+# scored windows ARE committed: they are the evidence for a published
+# negative result, they total under 90 KB, and rebuilding the baseline
+# costs 365 API calls. Ignored instead: the rolling monitoring pull, which
+# changes on every run, and selftest output, which is synthetic and must
+# never be mistaken for a measurement.
 drone_app/data/firms_oblast_weekly.csv
-drone_app/data/firms_baseline.csv
-drone_app/data/firms_persistent_cells.csv
 drone_app/data/*_SYNTHETIC.csv

@@ -44,6 +44,9 @@ WAR = DATA_DIR / "firms_oblast_weekly.csv"
 BASELINE = DATA_DIR / "firms_baseline.csv"
 MASK = DATA_DIR / "firms_persistent_cells.csv"
 SYNTH = DATA_DIR / "firms_oblast_weekly_SYNTHETIC.csv"
+SCORED = DATA_DIR / "firms_scored_window.csv"
+ALLHOURS = DATA_DIR / "firms_scored_allhours.csv"
+FEATURES = DATA_DIR / "oblast_features.csv"
 OBS = DATA_DIR / "observations.csv"
 MODEL = DATA_DIR / "weekly_forecast.csv"
 
@@ -80,6 +83,146 @@ st.info(
     "load lands.",
     icon="⚠️",
 )
+
+
+# ------------------------------------------------------------- the verdict
+def scored_table() -> pd.DataFrame | None:
+    """Every signal in the comparison, ranked against observed strikes.
+
+    Computed here from the committed CSVs rather than transcribed, so the
+    page cannot drift away from the data behind it."""
+    if not (SCORED.exists() and OBS.exists()):
+        return None
+    obs = pd.read_csv(OBS, parse_dates=["observation_date"])
+    wk = pd.read_csv(SCORED)
+    o = obs.groupby("oblast")["observed_drones"].sum()
+
+    rows = {}
+    mod_path = DATA_DIR / "updated_forecast.csv"
+    if mod_path.exists():
+        mod = pd.read_csv(mod_path)
+        if "share" in mod.columns:
+            rows["Deployed model allocation"] = mod.groupby("oblast")["share"].sum()
+    rows["Raw thermal count (no corrections)"] = \
+        wk.groupby("oblast")["detections"].sum()
+    if BASELINE.exists():
+        base = pd.read_csv(BASELINE)
+        weeks = sorted(wk["week"].unique())
+        rows["Pre-war thermal only, 2017-21"] = \
+            base[base["week"].isin(weeks)].groupby("oblast")["baseline_mean"].sum()
+    if ALLHOURS.exists():
+        rows["Thermal excess, all-hours"] = \
+            pd.read_csv(ALLHOURS).groupby("oblast")["excess"].sum()
+    rows["Thermal excess, night-only (the test)"] = \
+        wk.groupby("oblast")["excess"].sum()
+    if FEATURES.exists():
+        feat = pd.read_csv(FEATURES)
+        if "pop" in feat.columns:
+            rows["Population"] = feat.set_index("oblast")["pop"]
+
+    recs = []
+    for name, series in rows.items():
+        j = pd.concat([o.rename("obs"), series.rename("sig")], axis=1,
+                      join="inner").dropna()
+        if len(j) < 5:
+            continue
+        recs.append({"Signal": name,
+                     "Spearman": round(float(j.corr(method="spearman").iloc[0, 1]), 3),
+                     "Pearson": round(float(j.corr().iloc[0, 1]), 3),
+                     "Oblasts": int(len(j))})
+    out = pd.DataFrame(recs).sort_values("Spearman", ascending=False)
+    return out.reset_index(drop=True)
+
+
+_sc = scored_table()
+if _sc is not None and not _sc.empty:
+    _test = _sc[_sc["Signal"].str.contains("night-only")]
+    _tv = float(_test["Spearman"].iloc[0]) if not _test.empty else float("nan")
+    _mdl = _sc[_sc["Signal"].str.contains("Deployed model")]
+    _mv = float(_mdl["Spearman"].iloc[0]) if not _mdl.empty else float("nan")
+
+    st.error(
+        f"### The signal failed, and that is the result\n\n"
+        f"Night-only thermal excess ranks the oblasts at **Spearman "
+        f"{_tv:.3f}**. The deployed allocation scores **{_mv:.3f}** on the "
+        f"same 779 records. The threshold published before the pull was "
+        f"0.60. **{_tv:.3f} is below it, so the method is reported and not "
+        f"wired in.**",
+        icon="🚫",
+    )
+
+    st.markdown(
+        "#### The line that matters\n"
+        "**Fire detections from 2017–2021 — years before the invasion — rank "
+        "the oblasts better than the corrected war-time signal does.** A "
+        "signal recorded before any of these strikes happened 'predicts' "
+        "them better than one recorded during them.\n\n"
+        "Ukraine's fires and Russia's targets are both concentrated where "
+        "the industry, farmland and infrastructure are, so a raw count "
+        "inherits most of its apparent skill from static geography. The "
+        "corrections work — and that is exactly why the number falls. "
+        "Stripping the persistent sources, the daytime passes and the "
+        "pre-war seasonal mean removes the geography, and takes most of the "
+        "apparent skill with it, because the geography *was* the skill."
+    )
+
+    st.dataframe(_sc, use_container_width=True, hide_index=True)
+    st.caption(
+        "Ranked against drones actually observed, 5 May – 7 Jul 2026, 779 "
+        "oblast-day records. Read the Spearman column: Pearson is dominated "
+        "by Kyiv City and Kharkiv, which are extreme on both axes. Computed "
+        "live from the committed CSVs, not transcribed."
+    )
+
+    with st.expander("Falsifier outcomes — the four tests published in advance"):
+        st.markdown(
+            "| falsifier | threshold | measured | outcome |\n"
+            "|---|---|---|---|\n"
+            "| Excess is land use, not war | pre-war r > 0.5 | **0.348** | "
+            "**passed** — the corrections did their job |\n"
+            "| Same test on the *raw* count | pre-war r > 0.5 | **0.650** | "
+            "**fired** — the uncorrected count is land use |\n"
+            "| Excess ranks no better than population | pop ≥ 0.462 | "
+            "**0.210** | **passed** — excess beats population |\n"
+            "| Night-only is a filter artefact | rankings diverge | "
+            "**gap 0.102** | **fired, partially** |\n\n"
+            "The last one is the one to sit with. Night-only scores 0.462 "
+            "and all-hours scores 0.564; the two rankings still agree with "
+            "each other at 0.878, so the filter is not inventing a signal — "
+            "but a 0.10 swing in skill from one defensible filter choice "
+            "means the headline number is not stable to a decision made on "
+            "reasoning rather than data. Both are below 0.60, so the verdict "
+            "is unchanged either way."
+        )
+        st.markdown(
+            "**A fifth finding, not predicted in advance.** The model's "
+            "worst flaw is its distance bias. Thermal excess correlates with "
+            "distance from the border at **−0.517**; actual strikes "
+            "correlate at **−0.883**. The thermal signal has a *weaker* "
+            "distance gradient than the strikes it would have to correct — "
+            "so even at a low blend weight it would have pulled the "
+            "allocation the wrong way on the exact error it was recruited "
+            "to fix."
+        )
+
+    with st.expander("What this does not say"):
+        st.markdown(
+            "It does not say FIRMS is useless for Ukraine. It says "
+            "**oblast-level weekly thermal excess does not rank Ukrainian "
+            "oblasts by drone-strike load better than a simple "
+            "distance-and-target model already does.**\n\n"
+            "Narrower uses are untouched by this result: confirming a "
+            "specific reported strike, dating an ignition at a named "
+            "facility, measuring damage at a refinery. Those are point "
+            "queries, where a detection is evidence about one place at one "
+            "time and no spatial ranking is involved.\n\n"
+            "Two routes might rescue the spatial version, neither attempted "
+            "here: a much finer grid, where aggregation does not average the "
+            "war signal away into oblast totals, and an explicit land-use "
+            "control — cropland fraction per cell — instead of a pre-war "
+            "count that absorbs it."
+        )
+    st.divider()
 
 
 # ----------------------------------------------------------------- loaders
@@ -123,7 +266,12 @@ if not have_real:
         "python3 drone_app/firms_ingest.py --selftest\n\n"
         "# 2. build the pre-war seasonal baseline (2017-2021, one-off, slow)\n"
         "python3 drone_app/firms_ingest.py --map-key YOURKEY --baseline\n\n"
-        "# 3. pull the current window and score it\n"
+        "# 3. the scored window: the dates observations.csv covers, which\n"
+        "#    is the only window where a score against ground truth exists\n"
+        "python3 drone_app/firms_ingest.py --map-key YOURKEY \\\n"
+        "    --war-from 2026-05-05 --war-to 2026-07-07 \\\n"
+        "    --out firms_scored_window.csv\n\n"
+        "# 4. the rolling monitoring window (no ground-truth overlap)\n"
         "python3 drone_app/firms_ingest.py --map-key YOURKEY --war-days 120",
         language="bash",
     )

@@ -336,6 +336,49 @@ def fetch_range(map_key: str, source: str, start: date, end: date,
     return out
 
 
+def fetch_both(map_key: str, source: str, start: date, end: date,
+               bbox=UKRAINE_BBOX) -> pd.DataFrame:
+    """Union the archive and near-real-time products over one window.
+
+    Neither product covers a long window on its own, and -- the trap -- a
+    date outside a product's coverage returns ZERO ROWS, not an error. That
+    is indistinguishable from a genuinely quiet week. Measured 2026-11-30:
+    VIIRS_SNPP_SP served data to 2026-09-01 and nothing after; _NRT served
+    2026-08-28 onward and nothing before. A 120-day pull from either one
+    alone loses months of detections to apparent silence.
+
+    So pull both, report each product's actual coverage, and de-duplicate
+    on the overlap."""
+    base = source.replace("_NRT", "").replace("_SP", "")
+    frames = []
+    for suffix in ("_SP", "_NRT"):
+        prod = base + suffix
+        try:
+            part = fetch_range(map_key, prod, start, end, bbox, verbose=False)
+        except Exception as exc:                        # noqa: BLE001
+            print(f"  {prod:18s} unavailable: {str(exc)[:80]}")
+            continue
+        if part.empty:
+            print(f"  {prod:18s} returned nothing")
+            continue
+        d = pd.to_datetime(part["acq_date"], errors="coerce")
+        print(f"  {prod:18s} {len(part):7,} detections, "
+              f"covering {d.min().date()} .. {d.max().date()}")
+        frames.append(part)
+    if not frames:
+        raise RuntimeError("neither product returned data for this window")
+    out = pd.concat(frames, ignore_index=True)
+    keys = [c for c in ("latitude", "longitude", "acq_date", "acq_time")
+            if c in out.columns]
+    if keys:
+        before = len(out)
+        out = out.drop_duplicates(subset=keys)
+        if before != len(out):
+            print(f"  de-duplicated {before - len(out):,} rows in the "
+                  f"product overlap")
+    return out
+
+
 # ---------------------------------------------------------------- pipeline
 
 
@@ -419,11 +462,26 @@ def validate_against_observations(exc: pd.DataFrame,
     out["obs_window"] = (lo.date().isoformat(), hi.date().isoformat())
     out["obs_records"] = int(len(obs))
 
-    e = exc[(exc["acq_week_start"] >= lo) & (exc["acq_week_start"] <= hi)] \
-        if "acq_week_start" in exc.columns else exc
+    if "acq_week_start" in exc.columns:
+        # week_start() yields datetime.date, and read_csv yields str; either
+        # one raises TypeError against a Timestamp. Coerce, do not compare.
+        wk_start = pd.to_datetime(exc["acq_week_start"], errors="coerce")
+        out["thermal_window"] = (
+            wk_start.min().date().isoformat() if wk_start.notna().any() else None,
+            wk_start.max().date().isoformat() if wk_start.notna().any() else None)
+        # A week counts if its 7-day span OVERLAPS the window. Testing the
+        # week's start instead silently discards the first partial week --
+        # the ISO week holding 5 May 2026 starts 4 May -- which moved the
+        # headline correlation by 0.12 when this was wrong.
+        e = exc[(wk_start <= hi) & (wk_start + pd.Timedelta(days=6) >= lo)]
+    else:
+        e = exc
     if e.empty:
         return {"status": "no thermal weeks overlap the observation window",
-                "obs_window": out["obs_window"]}
+                "obs_window": out["obs_window"],
+                "thermal_window": out.get("thermal_window"),
+                "fix": "pull the observation window itself: "
+                       f"--war-from {lo.date()} --war-to {hi.date()}"}
 
     obs_by = obs.groupby("oblast")["observed_drones"].sum()
     exc_by = e.groupby("oblast")["excess"].sum()
@@ -493,12 +551,15 @@ def run_baseline(map_key: str, source: str, years=PREWAR_YEARS,
 
 
 def run_war(map_key: str, source: str, days: int, night_only: bool = True,
-            end: date | None = None) -> None:
+            end: date | None = None, start: date | None = None,
+            out_name: str | None = None) -> None:
     end = end or date.today()
-    start = end - timedelta(days=days - 1)
-    print(f"War window {start} .. {end}, source={source}")
+    start = start or (end - timedelta(days=days - 1))
+    if start > end:
+        raise SystemExit(f"--war-from {start} is after --war-to {end}")
+    print(f"War window {start} .. {end}")
     idx = OblastIndex()
-    raw = fetch_range(map_key, source, start, end)
+    raw = fetch_both(map_key, source, start, end)
     print(f"{len(raw):,} detections in the box")
 
     if MASK_OUT.exists():
@@ -534,8 +595,9 @@ def run_war(map_key: str, source: str, days: int, night_only: bool = True,
         wk["excess_sd"] = np.nan
 
     wk["night_only"] = night_only
-    wk.to_csv(WAR_OUT, index=False)
-    print(f"{len(wk):,} oblast-weeks -> {WAR_OUT.name}")
+    dest = DATA_DIR / out_name if out_name else WAR_OUT
+    wk.to_csv(dest, index=False)
+    print(f"{len(wk):,} oblast-weeks -> {dest.name}")
 
     donbas = wk[wk["oblast"].isin(DONBAS)]
     if not donbas.empty and donbas["excess"].notna().any():
@@ -645,6 +707,11 @@ def main(argv=None) -> int:
     p.add_argument("--source", default="VIIRS_SNPP_NRT",
                    help="use a *_SP product for the baseline years")
     p.add_argument("--war-days", type=int, default=120)
+    p.add_argument("--war-from", help="YYYY-MM-DD; overrides --war-days. "
+                   "Use the observations.csv window to score the test.")
+    p.add_argument("--war-to", help="YYYY-MM-DD; defaults to today")
+    p.add_argument("--out", help="write to this filename in drone_app/data "
+                   "instead of firms_oblast_weekly.csv")
     p.add_argument("--baseline", action="store_true",
                    help="build the pre-war seasonal baseline (large, one-off)")
     p.add_argument("--all-hours", action="store_true",
@@ -668,7 +735,10 @@ def main(argv=None) -> int:
             print(f"baseline needs archive data; using {src}")
         run_baseline(a.map_key, src, persist_months=a.persist_months,
                      night_only=night)
-    run_war(a.map_key, a.source, a.war_days, night_only=night)
+    run_war(a.map_key, a.source, a.war_days, night_only=night,
+            start=date.fromisoformat(a.war_from) if a.war_from else None,
+            end=date.fromisoformat(a.war_to) if a.war_to else None,
+            out_name=a.out)
     return 0
 
 

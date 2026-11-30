@@ -39,3 +39,11 @@ deploy/my-secrets.yaml~
 .env
 .env.*
 !.env.example
+
+# FIRMS pulls are generated data, not source. Regenerate with
+# drone_app/firms_ingest.py; the _SYNTHETIC file is selftest output and
+# must never be mistaken for a measurement.
+drone_app/data/firms_oblast_weekly.csv
+drone_app/data/firms_baseline.csv
+drone_app/data/firms_persistent_cells.csv
+drone_app/data/*_SYNTHETIC.csv

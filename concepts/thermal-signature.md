@@ -1,0 +1,214 @@
+# THERMAL SIGNATURE — satellite fire detections as an independent spatial check
+
+**The idea in one sentence.** The weakest part of this project's forecast is
+where it puts the drones, not how many it predicts; NASA FIRMS is the only
+free, independent, physically-measured spatial signal available; and over
+Donbas it is worthless until a pre-war seasonal baseline removes the
+agriculture and the steel.
+
+- **Author:** Connor McSweeney
+- **Date:** 2026-11-30
+- **Pipeline:** `drone_app/firms_ingest.py`
+- **Live page:** dronespredictions.net → 🔥 Thermal Signature
+- **Companion:** `concepts/model-diagnostics.md` (the error this attacks)
+- **Licence:** CC0 1.0 Universal
+- **Status:** method specified, pipeline built and self-tested, **test not yet
+  run on real data** — it needs a FIRMS MAP_KEY. The pass/fail threshold
+  below is published *before* the result, deliberately.
+
+---
+
+## 1. Why the spatial term and not the volume term
+
+`concepts/model-diagnostics.md` measured the deployed oblast allocation
+against the 779 oblast-day records in `observations.csv` (5,055 drones,
+5 May – 7 Jul 2026) and found an error that is monotonic in distance from
+the border:
+
+| oblast | km from border | observed share | model share | ratio |
+|---|---|---|---|---|
+| Lviv | 900 | 0.04% | 1.60% | **40×** |
+| Rivne | 650 | 0.97% | 4.25% | 4.4× |
+| Kyiv City | 280 | 1.92% | 7.74% | 4.0× |
+| Kharkiv | 30 | 14.22% | 7.55% | 0.5× |
+| Sumy | 25 | 15.13% | 4.91% | **0.3×** |
+
+Overall the deployed allocation correlates with observed strikes at
+**Pearson 0.637, Spearman 0.801** across the 24 oblasts present in both
+(computed fresh for this document; the diagnostics paper reports 0.646 on a
+share-error weighting of the same data).
+
+Two things make that the right target for a new data source. First, the
+error is large and structural rather than noisy. Second, the evidence
+underneath it is thin: **one source, one 9-week window, and the window
+closed on 7 July 2026** — before the jet-drone era began in mid-August. Any
+independent spatial observable is worth more here than another volume model.
+
+## 2. What FIRMS is, and what it is not
+
+NASA's Fire Information for Resource Management System distributes active-fire
+detections from VIIRS (375 m, Suomi-NPP and NOAA-20/21) and MODIS (1 km).
+Each detection is a pixel whose thermal signature exceeded a threshold on a
+satellite overpass. The archive runs to 2012, the API is free, and the
+MAP_KEY arrives by email.
+
+**It is a lagging indicator.** Fires follow strikes. Nothing in this concept
+predicts a launch count, and the pipeline is deliberately not wired into the
+volume forecast. The claim under test is narrower and, for this project, more
+useful: *does thermal excess rank the oblasts by where the load falls better
+than the deployed allocation does?*
+
+## 3. The confound is the whole problem
+
+Over eastern Ukraine, most thermal detections have nothing to do with the
+war. Donbas is simultaneously:
+
+- **farmland** — stubble and residue burning, concentrated in spring and
+  late summer, and historically enormous in Ukraine;
+- **heavy industry** — coke batteries, blast furnaces, steel plants,
+  gas flares and burning slag heaps, which register as permanent hot pixels.
+
+A raw detection count over Donetsk measures the agricultural calendar and
+the location of the steel industry. It would also produce a beautiful,
+entirely spurious "war signal" every April and every September.
+
+## 4. Three corrections, in the order applied
+
+**1. Persistent-source mask.** Round every pre-war detection to a ~1 km
+cell. Any cell that lit up in ≥ 6 distinct months of the baseline period is
+a factory, a flare or a tip — infrastructure, not an event. Those cells are
+dropped from the war window *and* the baseline, so the comparison stays
+like-for-like.
+
+**2. Night overpass only.** Agricultural burning is a daytime activity
+carried out by people; ignitions from munitions burn through the night.
+Keeping only `daynight == 'N'` — roughly 01:30 local for Suomi-NPP — removes
+most of the farm signal at the cost of about half the observations. This is
+the standard OSINT practice and it is a filter, not a fix.
+
+**3. Seasonal baseline.** For each oblast and each ISO week of the year,
+take the mean night count over 2017–2021. The published quantity is
+
+    excess(oblast, week) = observed − pre-war mean for that oblast and week
+
+so a normal April in Kharkiv nets to approximately zero and only the
+departure survives. The baseline's standard deviation is retained so excess
+can also be expressed in sigma, because +20 detections means something
+different in Donetsk in April than in Volyn in January.
+
+None of the three is sufficient alone, and together they do not make the
+series clean — see §7.
+
+## 5. The test, stated before the result
+
+Pulled thermal excess per oblast is summed over the observation window and
+ranked against the same 779 records the deployed allocation was scored on.
+Both signals answer one question: *how well does this rank the oblasts by
+how much actually landed on them?*
+
+| | Pearson | Spearman |
+|---|---|---|
+| Deployed oblast allocation | 0.637 | 0.801 |
+| FIRMS thermal excess | **pending a MAP_KEY** | **pending** |
+
+**Spearman is the figure to read.** Pearson is dominated by Kyiv City and
+Kharkiv, which are extreme on both axes; rank correlation asks the question
+the allocation actually has to get right.
+
+**Decision rule, fixed in advance:**
+
+- **Spearman > 0.801** → thermal excess carries spatial information the
+  deployed model lacks. Worth blending into the allocation as a term, with a
+  weight fitted by leave-one-out, not by eye.
+- **0.60 – 0.801** → informative but not better. Worth keeping as a
+  monitoring series and a change-detector; not worth changing the allocation.
+- **< 0.60** → the confounds won. Report the negative result, keep the page
+  as a record of what was tried, and do not wire it in.
+
+Publishing the threshold first is the point. The cheapest way to get a
+flattering number out of this data would be to choose the mask threshold,
+the confidence floor and the night filter after seeing which combination
+correlates best, and there are enough knobs here to manufacture almost any
+answer.
+
+## 6. Why Donbas specifically
+
+The question that prompted this was whether FIRMS over Donbas could feed the
+forecast. Donbas is the hardest case and the most informative one:
+
+- it has **the highest strike density** on the front, so the war signal is
+  strongest there;
+- it has **the worst confound**, being both the agricultural east and the
+  industrial heartland;
+- and **half of it is occupied**, which means roughly half the area has no
+  comparable ground-truth stream to validate against.
+
+If the method survives Donbas it will survive anywhere in Ukraine. If it
+fails, it most likely fails here first.
+
+## 7. Limits, and what would falsify this
+
+**Known weaknesses.**
+
+- **Cloud suppresses detections.** A quiet week may be a cloudy week.
+  No cloud-fraction correction is applied, so the series carries an
+  unmodelled weather term.
+- **Two overpasses a day is a sample, not a census.** A fire that starts
+  and burns out between passes is invisible; night-only makes this worse on
+  purpose.
+- **The baseline years are pre-invasion, not pre-war.** 2017–2021 already
+  contains the post-2014 Donbas conflict at low intensity, so the baseline
+  over-states "peace" in Donetsk and Luhansk specifically. This biases their
+  excess *downward* — the reported Donbas figure is conservative.
+- **The mask is blunt.** A 6-month threshold also drops genuinely
+  repeatedly-struck sites: a refinery hit monthly looks exactly like a
+  refinery flaring monthly. This discards real signal to avoid a worse
+  error, and the trade-off is not tuned.
+- **Agriculture itself changed.** Mined and abandoned fields do not get
+  burned. Some apparent "excess" may be the *absence* of farming measured
+  against a baseline that assumed it — an effect running the other way, and
+  not separated here.
+- **Occupied territory reports differently**, so Luhansk, Crimea and the
+  occupied parts of Donetsk and Zaporizhzhia cannot be validated at all.
+- **Validation window is 9 weeks** and ends 7 Jul 2026, before the jet era.
+
+**Falsifiers.**
+
+- Thermal excess over 2017–2021 *itself* correlates with the deployed
+  allocation at r > 0.5 → the mask and baseline are not removing the
+  static industrial and agricultural geography, and the whole signal is
+  land use rather than war.
+- Excess ranks oblasts no better than population does → it is measuring
+  where people and infrastructure are, which the model already knows.
+- Night-only and all-hours pulls give materially different oblast rankings
+  → the agricultural filter is doing the work, and the result is a filter
+  artefact rather than a measurement.
+- A cloud-fraction control removes the correlation → the series is weather.
+
+## 8. Reproducing it
+
+```bash
+# pipeline check, no key needed: geometry, mask, baseline, excess arithmetic
+python3 drone_app/firms_ingest.py --selftest
+
+# free MAP_KEY, emailed in a minute:
+#   https://firms.modaps.eosdis.nasa.gov/api/map_key/
+
+# one-off: the 2017-2021 seasonal baseline and the persistent-source mask
+python3 drone_app/firms_ingest.py --map-key YOURKEY --baseline
+
+# the current window, scored against observations.csv
+python3 drone_app/firms_ingest.py --map-key YOURKEY --war-days 120
+```
+
+API shape verified against `firms.modaps.eosdis.nasa.gov/api/area/` on
+2026-11-30: bounding boxes are `west,south,east,north`, `DAY_RANGE` is capped
+at 5 days per call, `*_SP` products serve the archive years and `*_NRT` the
+recent window. The CSV column list is not documented on that page, so the
+parser normalises whichever schema arrives rather than assuming one.
+
+---
+
+*Method: bounded arithmetic, and a threshold published before the result.
+Data: NASA FIRMS (VIIRS 375 m), free. Companion to
+`concepts/model-diagnostics.md`.*

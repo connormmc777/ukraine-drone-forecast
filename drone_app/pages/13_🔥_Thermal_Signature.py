@@ -1,0 +1,395 @@
+"""
+Thermal Signature — NASA FIRMS as an independent spatial check.
+
+Why this page exists
+--------------------
+`analysis/model_diagnostics.py` established that the spatial side of the
+forecast is its weakest component: the oblast allocation over-states Lviv by
+40x and under-states Sumy by 3x, measured against 779 oblast-day records
+that run 5 May - 7 Jul 2026 and then stop. One short window, one source.
+
+FIRMS is the only free, independent, physically-measured spatial signal
+available. VIIRS detects thermal anomalies at 375 m on two overpasses a day,
+globally, with an archive back to 2012 — which is what makes a pre-war
+baseline possible, and a baseline is the whole ballgame over Donbas, where
+most heat is farmland and steel rather than war.
+
+What this page does NOT claim
+-----------------------------
+FIRMS is not a leading indicator. Fires follow strikes. Nothing here feeds
+the volume forecast and no number on this page predicts a launch count. The
+single question under test is whether thermal excess carries usable
+information about WHERE the load falls — the axis the model gets wrong.
+
+Pipeline: `drone_app/firms_ingest.py`. Method: `concepts/thermal-signature.md`.
+"""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import streamlit as st
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+
+APP_DIR = Path(__file__).parent.parent
+DATA_DIR = APP_DIR / "data"
+if str(APP_DIR) not in sys.path:
+    sys.path.insert(0, str(APP_DIR))
+
+WAR = DATA_DIR / "firms_oblast_weekly.csv"
+BASELINE = DATA_DIR / "firms_baseline.csv"
+MASK = DATA_DIR / "firms_persistent_cells.csv"
+SYNTH = DATA_DIR / "firms_oblast_weekly_SYNTHETIC.csv"
+OBS = DATA_DIR / "observations.csv"
+MODEL = DATA_DIR / "weekly_forecast.csv"
+
+st.set_page_config(page_title="Thermal Signature", page_icon="🔥",
+                   layout="wide")
+
+# Validated categorical palette (light surface, adjacent pairs all pass):
+# fire / model / baseline-neutral. Every series is direct-labelled and every
+# chart ships a table view. See references/palette.md.
+FIRE, MODEL_C, NEUTRAL = "#c25a1f", "#2a78d6", "#8a8984"
+INK, INK2, GRID = "#0b0b0b", "#52514e", "#dedcd4"
+
+DONBAS = ("Donetsk", "Luhansk")
+
+st.title("🔥 Thermal Signature — an independent check on *where*")
+
+st.markdown(
+    "The forecast's weakest component is its **spatial allocation**. "
+    "`model_diagnostics` measured it against 779 oblast-day records from a "
+    "single 9-week window and found errors that grow with distance — 40× "
+    "over-statement on Lviv, 0.3× on Sumy. One window, one source, and the "
+    "window closed on 7 July.\n\n"
+    "NASA FIRMS gives a second, physically-measured opinion: satellite "
+    "thermal anomalies at 375 m, twice a day, free, with an archive back to "
+    "2012. The archive is what matters, because over Donbas most heat is "
+    "**agriculture and heavy industry**, not war — and only a pre-war "
+    "baseline can separate them."
+)
+
+st.info(
+    "**What this cannot do.** Fires follow strikes, so this is a lagging "
+    "indicator and it feeds nothing in the volume forecast. The only claim "
+    "under test is whether thermal excess is informative about *where* the "
+    "load lands.",
+    icon="⚠️",
+)
+
+
+# ----------------------------------------------------------------- loaders
+@st.cache_data(show_spinner=False)
+def load_csv(path_str: str, mtime: float) -> pd.DataFrame:
+    """mtime is in the signature so the cache invalidates on a fresh pull."""
+    df = pd.read_csv(path_str)
+    for c in ("acq_week_start",):
+        if c in df.columns:
+            df[c] = pd.to_datetime(df[c], errors="coerce")
+    return df
+
+
+def read(path: Path) -> pd.DataFrame | None:
+    if not path.exists():
+        return None
+    return load_csv(str(path), path.stat().st_mtime)
+
+
+war = read(WAR)
+have_real = war is not None and not war.empty
+
+# ------------------------------------------------------- no data: say so
+if not have_real:
+    st.warning(
+        "**No FIRMS data pulled yet, so this page has no numbers on it.** "
+        "That is deliberate — the alternative would be showing you something "
+        "invented.",
+        icon="🔑",
+    )
+    st.subheader("Three commands to fill it")
+    st.markdown(
+        "A MAP_KEY is free and arrives by email in a minute or two from "
+        "[firms.modaps.eosdis.nasa.gov/api/map_key/]"
+        "(https://firms.modaps.eosdis.nasa.gov/api/map_key/). "
+        "It is rate-limited to 5,000 transactions per 10 minutes, which is "
+        "far more than this needs."
+    )
+    st.code(
+        "# 1. prove the pipeline runs — no key needed\n"
+        "python3 drone_app/firms_ingest.py --selftest\n\n"
+        "# 2. build the pre-war seasonal baseline (2017-2021, one-off, slow)\n"
+        "python3 drone_app/firms_ingest.py --map-key YOURKEY --baseline\n\n"
+        "# 3. pull the current window and score it\n"
+        "python3 drone_app/firms_ingest.py --map-key YOURKEY --war-days 120",
+        language="bash",
+    )
+    st.caption(
+        "Step 2 is the expensive one and only has to run once. Skip it and "
+        "step 3 still works, but it writes raw counts with no seasonal "
+        "correction — which over Donbas in April measures the stubble "
+        "burning, not the war."
+    )
+
+    if SYNTH.exists():
+        with st.expander("Inspect the pipeline on synthetic data "
+                         "(fabricated numbers — not a measurement)"):
+            synth = read(SYNTH)
+            st.error(
+                "Every value below was generated by `--selftest` to exercise "
+                "the code. It describes nothing about Ukraine and must never "
+                "be quoted.",
+                icon="🧪",
+            )
+            st.dataframe(synth, use_container_width=True, hide_index=True)
+
+# --------------------------------------------------------- data: analyse
+else:
+    has_excess = "excess" in war.columns and war["excess"].notna().any()
+    night_only = bool(war["night_only"].iloc[0]) if "night_only" in war else True
+
+    if "acq_week_start" in war.columns and war["acq_week_start"].notna().any():
+        w_lo = war["acq_week_start"].min().date()
+        w_hi = war["acq_week_start"].max().date()
+    else:
+        w_lo = w_hi = None
+
+    if not has_excess:
+        st.error(
+            "This pull has **no pre-war baseline**, so the seasonal confound "
+            "is still in the numbers. Counts below are raw. Run "
+            "`--baseline` before reading anything into them.",
+            icon="🌾",
+        )
+
+    k = st.columns(4)
+    k[0].metric("Detections in window", f"{int(war['detections'].sum()):,}")
+    k[1].metric("Oblast-weeks", f"{len(war):,}")
+    k[2].metric("Window", f"{w_lo} → {w_hi}" if w_lo else "—")
+    k[3].metric("Overpass filter", "night only" if night_only else "all hours")
+
+    donbas = war[war["oblast"].isin(DONBAS)]
+    if has_excess and not donbas.empty:
+        st.metric(
+            f"Donbas thermal excess ({' + '.join(DONBAS)})",
+            f"{donbas['excess'].sum():+,.0f} detections over pre-war baseline",
+        )
+
+    # ---- Donbas over time: observed against its own seasonal baseline ----
+    if not donbas.empty:
+        st.subheader("Donbas, week by week, against its own pre-war normal")
+        agg = (donbas.groupby("acq_week_start")
+               .agg(detections=("detections", "sum"),
+                    baseline=("baseline_mean", "sum"))
+               .reset_index().sort_values("acq_week_start"))
+
+        fig, ax = plt.subplots(figsize=(11, 4.2))
+        fig.patch.set_facecolor("white")
+        ax.plot(agg["acq_week_start"], agg["detections"], color=FIRE, lw=2.2,
+                label="Observed night detections")
+        if has_excess:
+            ax.plot(agg["acq_week_start"], agg["baseline"], color=NEUTRAL,
+                    lw=2.0, ls="--", label="Pre-war seasonal normal")
+            ax.fill_between(agg["acq_week_start"], agg["baseline"],
+                            agg["detections"],
+                            where=agg["detections"] >= agg["baseline"],
+                            color=FIRE, alpha=0.18, label="Excess")
+        if len(agg):
+            last = agg.iloc[-1]
+            ax.annotate(f"{last['detections']:,.0f}",
+                        xy=(last["acq_week_start"], last["detections"]),
+                        xytext=(6, 4), textcoords="offset points",
+                        color=FIRE, fontweight="bold", fontsize=10)
+        ax.set_ylabel("Detections per week", color=INK2)
+        ax.grid(True, axis="y", color=GRID, lw=0.8)
+        ax.set_axisbelow(True)
+        for sp in ("top", "right"):
+            ax.spines[sp].set_visible(False)
+        ax.legend(frameon=False, fontsize=9)
+        fig.tight_layout()
+        st.pyplot(fig, use_container_width=True)
+        plt.close(fig)
+        st.caption(
+            "Same units on one axis — these are both counts per week, so "
+            "there is no second scale to misalign. The dashed line is what "
+            "this week of the year normally looks like in these two oblasts, "
+            "averaged over 2017-2021, after the persistent-source mask."
+        )
+        with st.expander("Table view — Donbas weekly"):
+            st.dataframe(agg, use_container_width=True, hide_index=True)
+
+    # ---- excess by oblast ----
+    if has_excess:
+        st.subheader("Thermal excess by oblast")
+        by = (war.groupby("oblast")["excess"].sum()
+              .sort_values(ascending=True).reset_index())
+        fig, ax = plt.subplots(figsize=(10, max(4.0, 0.33 * len(by))))
+        fig.patch.set_facecolor("white")
+        colors = [FIRE if o in DONBAS else NEUTRAL for o in by["oblast"]]
+        ax.barh(by["oblast"], by["excess"], color=colors, height=0.68)
+        for y, v in enumerate(by["excess"]):
+            ax.text(v + (abs(by["excess"]).max() * 0.01 if v >= 0
+                         else -abs(by["excess"]).max() * 0.01),
+                    y, f"{v:+,.0f}", va="center",
+                    ha="left" if v >= 0 else "right",
+                    fontsize=8.5, color=INK2)
+        ax.axvline(0, color=INK, lw=1.0)
+        ax.set_xlabel("Detections above pre-war seasonal normal", color=INK2)
+        ax.grid(True, axis="x", color=GRID, lw=0.8)
+        ax.set_axisbelow(True)
+        for sp in ("top", "right", "left"):
+            ax.spines[sp].set_visible(False)
+        ax.tick_params(labelsize=9)
+        fig.tight_layout()
+        st.pyplot(fig, use_container_width=True)
+        plt.close(fig)
+        st.caption("Donbas highlighted. Luhansk is almost entirely occupied "
+                   "and is not in the forecast's oblast set; it is shown "
+                   "because the thermal record does not care who holds the "
+                   "ground, and excluded from the test below.")
+        with st.expander("Table view — excess by oblast"):
+            st.dataframe(by.sort_values("excess", ascending=False),
+                         use_container_width=True, hide_index=True)
+
+    # ---- THE TEST ----
+    st.subheader("The test: does thermal excess beat the model at *where*?")
+    try:
+        from firms_ingest import validate_against_observations
+        v = validate_against_observations(war)
+    except Exception as exc:                            # noqa: BLE001
+        v = {"status": f"validation failed: {exc}"}
+
+    if v.get("status") != "ok":
+        st.warning(
+            f"Not scored: {v.get('status')}. "
+            "The 779 observation records run 5 May – 7 Jul 2026; a thermal "
+            "pull has to overlap that window to be comparable. Use "
+            "`--war-days` large enough to reach back into it, or pull the "
+            "archive for those dates with a `_SP` source.",
+            icon="📏",
+        )
+    else:
+        st.markdown(
+            f"Both columns answer the same question against the same "
+            f"{v['n_oblasts']} oblasts and the same "
+            f"{v['obs_records']:,} observation records "
+            f"({v['obs_window'][0]} → {v['obs_window'][1]}): **how well does "
+            f"this signal rank the oblasts by how much actually landed on "
+            f"them?**"
+        )
+        rows = [
+            {"signal": "FIRMS thermal excess",
+             "pearson r": v.get("pearson_excess"),
+             "spearman r": v.get("spearman_excess")},
+            {"signal": "Deployed oblast model",
+             "pearson r": v.get("pearson_model"),
+             "spearman r": v.get("spearman_model")},
+        ]
+        st.dataframe(pd.DataFrame(rows).round(3),
+                     use_container_width=True, hide_index=True)
+        pe, pm = v.get("pearson_excess"), v.get("pearson_model")
+        if pe is not None and pm is not None:
+            if pe > pm:
+                st.success(
+                    f"Thermal excess ranks the oblasts better than the "
+                    f"deployed allocation ({pe:.3f} vs {pm:.3f}). That makes "
+                    f"it a candidate input to the spatial term — not a "
+                    f"replacement, and not evidence about volume.",
+                    icon="✅",
+                )
+            else:
+                st.info(
+                    f"Thermal excess does **not** beat the deployed "
+                    f"allocation ({pe:.3f} vs {pm:.3f}). Reported as found. "
+                    f"A negative result here is the cheapest thing on this "
+                    f"page: it says don't wire it in.",
+                    icon="➖",
+                )
+        st.caption(
+            "Spearman is the one to read. Pearson is dominated by Kyiv City "
+            "and Kharkiv, which are extreme on both axes; rank correlation "
+            "asks the question the allocation actually has to get right."
+        )
+
+# ------------------------------------------------------- method, always on
+st.divider()
+st.subheader("The confound, and the three things done about it")
+st.markdown(
+    "Over Donbas most thermal detections have nothing to do with the war. "
+    "Eastern Ukraine is farmland and heavy industry at once: stubble burning "
+    "in spring and autumn, coke batteries, steel plants, slag heaps, flares. "
+    "Raw counts measure the agricultural calendar. Three corrections, in the "
+    "order applied:"
+)
+st.markdown(
+    "1. **Persistent-source mask.** Any ~1 km cell that lit up in ≥6 "
+    "distinct months of 2017-2021 is a factory, a flare or a tip, not an "
+    "event. Dropped from both the war window and the baseline.\n"
+    "2. **Night overpass only.** Agricultural burning is a daytime "
+    "activity; strike ignitions burn through the night. Keeping only "
+    "`daynight == 'N'` (~01:30 local for Suomi-NPP) removes most of the farm "
+    "signal and costs about half the observations. `--all-hours` turns it "
+    "off.\n"
+    "3. **Seasonal baseline.** For each oblast and each ISO week of the "
+    "year, the mean night count over 2017-2021. The reported figure is "
+    "**excess = observed − that mean**, so a normal April nets to roughly "
+    "zero."
+)
+
+counts = []
+if MASK.exists():
+    try:
+        counts.append(f"persistent-source mask: "
+                      f"{len(pd.read_csv(MASK)):,} cells")
+    except Exception:                                    # noqa: BLE001
+        pass
+if BASELINE.exists():
+    try:
+        b = pd.read_csv(BASELINE)
+        counts.append(f"baseline: {b['oblast'].nunique()} oblasts × "
+                      f"{b['week'].nunique()} weeks of the year")
+    except Exception:                                    # noqa: BLE001
+        pass
+if counts:
+    st.caption("Built on this machine — " + "; ".join(counts) + ".")
+else:
+    st.caption("Neither the mask nor the baseline has been built yet.")
+
+with st.expander("Limits — read before quoting any of this"):
+    st.markdown(
+        "- **Lagging, not leading.** Fires follow strikes. This cannot "
+        "forecast volume and is not wired into anything that does.\n"
+        "- **Cloud suppresses detections.** A quiet week can be a cloudy "
+        "week. Nothing here corrects for cloud fraction, so the series has a "
+        "weather term in it that is not modelled.\n"
+        "- **Two overpasses a day is a sample, not a census.** A fire that "
+        "starts and burns out between passes is invisible. Night-only makes "
+        "this worse, deliberately.\n"
+        "- **Occupied territory reports differently.** Luhansk, Crimea and "
+        "the occupied parts of Donetsk and Zaporizhzhia have no comparable "
+        "ground-truth stream, so the thermal series there cannot be "
+        "validated at all. That is exactly half of Donbas.\n"
+        "- **The baseline years are pre-invasion, not pre-war.** 2017-2021 "
+        "already contains the 2014-onward Donbas conflict at low intensity. "
+        "The baseline therefore over-states 'peace' in Donetsk and Luhansk "
+        "specifically, which biases their excess *downward*.\n"
+        "- **The mask is blunt.** A 6-month threshold drops genuinely "
+        "repeatedly-struck sites — a refinery hit monthly looks like a "
+        "refinery flaring monthly. This throws away real signal to avoid a "
+        "worse error, and the trade is not tuned.\n"
+        "- **Agriculture changed.** Mined and abandoned fields do not get "
+        "burned. Some of the measured 'excess' over Donbas may be the "
+        "*absence* of farming showing up against a baseline that assumed "
+        "it — an effect that runs the other way and is not separated here.\n"
+        "- **The validation window is 9 weeks and ends 7 Jul 2026.** Any "
+        "correlation reported above is measured on that window, which is "
+        "before the jet-drone era began in mid-August."
+    )
+
+st.caption("Pipeline: `drone_app/firms_ingest.py` · "
+           "Method: `concepts/thermal-signature.md` · "
+           "Data: NASA FIRMS (VIIRS 375 m), free MAP_KEY · "
+           "Diagnostics: `analysis/model_diagnostics.py`")

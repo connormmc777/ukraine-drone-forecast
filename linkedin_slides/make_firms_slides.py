@@ -102,6 +102,33 @@ def measure() -> pd.DataFrame:
     return pd.DataFrame(recs).sort_values("spearman").reset_index(drop=True)
 
 
+def falsifiers() -> dict:
+    """The published falsifiers, scored live. Nothing here is typed in."""
+    obs = pd.read_csv(DATA / "observations.csv", parse_dates=["observation_date"])
+    wk = pd.read_csv(DATA / "firms_scored_window.csv")
+    ah = pd.read_csv(DATA / "firms_scored_allhours.csv")
+    base = pd.read_csv(DATA / "firms_baseline.csv")
+    feat = pd.read_csv(DATA / "oblast_features.csv")
+    o = obs.groupby("oblast")["observed_drones"].sum()
+    weeks = sorted(wk["week"].unique())
+    exc = wk.groupby("oblast")["excess"].sum()
+    raw = wk.groupby("oblast")["detections"].sum()
+    excah = ah.groupby("oblast")["excess"].sum()
+    pw = base[base["week"].isin(weeks)].groupby("oblast")["baseline_mean"].sum()
+
+    def r(a, b):
+        j = pd.concat([a.rename("a"), b.rename("b")], axis=1,
+                      join="inner").dropna()
+        return float(j.corr(method="spearman").iloc[0, 1])
+
+    return {"excess_vs_prewar": r(exc, pw), "raw_vs_prewar": r(raw, pw),
+            "pop": r(feat.set_index("oblast")["pop"], o),
+            "night": r(exc, o), "allhours": r(excah, o),
+            "agreement": r(exc, excah),
+            "exc_dist": r(exc, feat.set_index("oblast")["border_dist"]),
+            "obs_dist": r(o, feat.set_index("oblast")["border_dist"])}
+
+
 def new_slide():
     fig = plt.figure(figsize=(8, 10), dpi=150)
     fig.patch.set_facecolor(BG)
@@ -381,10 +408,20 @@ def slide_verdict(t: pd.DataFrame):
              fontsize=10.5, fontweight="bold", color=ACCENT, va="top")
     # Outcome colour is a status, so it must not borrow a series hue.
     # Each row also carries the word, so the state is never colour-alone.
-    rows = [("Excess is just land use", "0.348", "passed", INK2),
-            ("Raw count is just land use", "0.650", "FIRED", ACCENT),
-            ("Excess loses to population", "0.210", "passed", INK2),
-            ("Night filter is an artefact", "gap 0.102", "FIRED", ACCENT)]
+    f = falsifiers()
+    gap = abs(f["night"] - f["allhours"])
+    rows = [("Excess is just land use", f"{f['excess_vs_prewar']:.3f}",
+             "passed" if f["excess_vs_prewar"] <= 0.5 else "FIRED",
+             INK2 if f["excess_vs_prewar"] <= 0.5 else ACCENT),
+            ("Raw count is just land use", f"{f['raw_vs_prewar']:.3f}",
+             "passed" if f["raw_vs_prewar"] <= 0.5 else "FIRED",
+             INK2 if f["raw_vs_prewar"] <= 0.5 else ACCENT),
+            ("Excess loses to population", f"{f['pop']:.3f}",
+             "passed" if f["pop"] < f["night"] else "FIRED",
+             INK2 if f["pop"] < f["night"] else ACCENT),
+            ("Night filter is an artefact", f"gap {gap:.3f}",
+             "passed" if gap < 0.05 else "FIRED",
+             INK2 if gap < 0.05 else ACCENT)]
     y = 0.542
     for label, val, outcome, col in rows:
         fig.text(0.105, y, label, fontsize=11.4, color=INK, va="top")
@@ -397,10 +434,11 @@ def slide_verdict(t: pd.DataFrame):
              "And one nobody predicted:",
              fontsize=12.4, color=INK, va="top", fontweight="bold")
     fig.text(0.065, 0.332,
-             "The model's worst flaw is its distance bias. Thermal excess tracks\n"
-             "distance from the border at −0.52; real strikes track it at −0.88.\n"
-             "The signal has a WEAKER distance gradient than the error it was\n"
-             "recruited to fix — it would have pulled the allocation the wrong way.",
+             f"The model's worst flaw is its distance bias. Thermal excess tracks\n"
+             f"border distance at {f['exc_dist']:.2f}; real strikes track it at "
+             f"{f['obs_dist']:.2f}.\n"
+             f"The signal has a WEAKER distance gradient than the error it was\n"
+             f"recruited to fix — it would have pulled the allocation the wrong way.",
              fontsize=11.6, color=INK2, va="top", linespacing=1.52)
 
     card(fig, 0.065, 0.082, 0.87, 0.090)
@@ -411,6 +449,152 @@ def slide_verdict(t: pd.DataFrame):
              fontsize=12.4, color=ACCENT, ha="center", va="top")
     save(fig, "71_thermal_verdict.png")
 
+
+# ------------------------------------------------------------------ slide 72
+FRONT = {"Donetsk", "Luhansk", "Zaporizhzhia", "Kherson", "Kharkiv",
+         "Autonomous Republic of Crimea", "Sevastopol"}
+WEST = {"Lviv", "Volyn", "Zakarpattia", "Ivano-Frankivsk", "Ternopil",
+        "Rivne", "Chernivtsi", "Khmelnytskyi"}
+
+
+def decline_data() -> dict:
+    """Is the wartime thermal signal up or down on pre-war? Measured."""
+    base = pd.read_csv(DATA / "firms_baseline.csv")
+    wk = pd.read_csv(DATA / "firms_scored_window.csv")
+    weeks = sorted(wk["week"].unique())
+    now = wk.groupby("oblast")["detections"].sum()
+    pre = base[base["week"].isin(weeks)].groupby("oblast")["baseline_mean"].sum()
+    t = pd.concat([pre.rename("pre"), now.rename("now")], axis=1).fillna(0.0)
+
+    def zone(o):
+        return "Front line\nand occupied" if o in FRONT else (
+            "Western\nrear" if o in WEST else "Centre")
+    t["zone"] = [zone(o) for o in t.index]
+    g = t.groupby("zone")[["pre", "now"]].sum()
+    g["pct"] = 100 * (g["now"] / g["pre"] - 1)
+    season = base.groupby("week")["baseline_mean"].sum()
+    return {"zones": g.reindex(["Front line\nand occupied", "Centre",
+                                "Western\nrear"]),
+            "season": season, "weeks": weeks,
+            "nat_pre": float(pre.sum()), "nat_now": float(now.sum())}
+
+
+def slide_season(d: dict):
+    fig = new_slide()
+    chrome(fig, "the premise, checked", "The fires did not\nfall. The calendar\nmoved", hsize=33, hy=0.912)
+
+    fig.text(0.065, 0.725,
+             "Raw pull totals look far smaller in 2026 than in 2017 — which\n"
+             "reads as a collapse. It is not one. Ukraine's fire year has two\n"
+             "huge peaks, and the window with ground truth sits between them.",
+             fontsize=12.4, color=INK2, va="top", linespacing=1.6)
+
+    ax = fig.add_axes([0.105, 0.335, 0.835, 0.320])
+    ax.set_facecolor(BG)
+    se = d["season"].reindex(range(1, 53)).fillna(0.0)
+    ax.plot(se.index, se.values, color=LANDUSE, lw=2.0, zorder=3)
+    ax.fill_between(se.index, 0, se.values, color=LANDUSE, alpha=0.10, zorder=1)
+    lo, hi = min(d["weeks"]), max(d["weeks"])
+    ax.axvspan(lo, hi, color=FIRE, alpha=0.20, zorder=2)
+    ax.text((lo + hi) / 2, se.max() * 0.52, "the only window\nwith ground truth",
+            color=FIRE, fontsize=10.5, fontweight="bold", ha="center",
+            va="center", zorder=6,
+            bbox=dict(facecolor=BG, edgecolor="none", pad=2.0))
+    # Both labels sit OUTSIDE the highlighted band, on the far side of
+    # their own peak, so neither crosses the shaded window.
+    ax.annotate("spring\nstubble burning", xy=(13.4, se.loc[13]),
+                xytext=(1.6, se.max() * 0.86), fontsize=10, color=INK2,
+                ha="left", va="top", linespacing=1.35,
+                arrowprops=dict(arrowstyle="-", color=MUT, lw=1.0,
+                                shrinkA=2, shrinkB=3))
+    ax.annotate("harvest\nburning", xy=(32.4, se.loc[32]),
+                xytext=(37.5, se.max() * 0.86), fontsize=10, color=INK2,
+                ha="left", va="top", linespacing=1.35,
+                arrowprops=dict(arrowstyle="-", color=MUT, lw=1.0,
+                                shrinkA=2, shrinkB=3))
+    ax.set_xlim(1, 52); ax.set_ylim(0, se.max() * 1.12)
+    ax.set_xticks([1, 9, 18, 27, 36, 44, 52])
+    ax.set_xticklabels(["Jan", "Mar", "May", "Jul", "Sep", "Nov", "Dec"])
+    ax.grid(True, axis="y", color=GRID, lw=0.9); ax.set_axisbelow(True)
+    for sp in ("top", "right", "left"):
+        ax.spines[sp].set_visible(False)
+    ax.spines["bottom"].set_color(GRID)
+    ax.tick_params(colors=INK2, labelsize=10)
+    ax.set_ylabel("pre-war fire detections per week", color=INK2, fontsize=10.5)
+
+    card(fig, 0.065, 0.100, 0.87, 0.148)
+    fig.text(0.095, 0.230, "COMPARING A TROUGH WITH A PEAK", fontsize=10.5,
+             fontweight="bold", color=ACCENT, va="top")
+    fig.text(0.095, 0.198,
+             "The scored window holds 7% of a normal Ukrainian fire year.\n"
+             "The April peak alone holds 20%. Set one against the other and\n"
+             "you can produce any 'collapse' you like.",
+             fontsize=12.0, color=INK, va="top", linespacing=1.52)
+    fig.text(0.095, 0.126,
+             "This is exactly why the method uses a per-week seasonal baseline.",
+             fontsize=11.4, color=INK2, va="top")
+    save(fig, "72_thermal_season.png")
+
+
+# ------------------------------------------------------------------ slide 73
+def slide_updown(d: dict):
+    fig = new_slide()
+    g = d["zones"]
+    nat = 100 * (d["nat_now"] / d["nat_pre"] - 1)
+    chrome(fig, "like for like", f"Same weeks, same\nfilters: fires are up\n{nat:.0f}%",
+           hsize=33, hy=0.912)
+
+    fig.text(0.065, 0.742,
+             "Night-only, industrial pixels masked, identical weeks of the year,\n"
+             "same satellite (Suomi-NPP) on both sides of the comparison.",
+             fontsize=12.4, color=INK2, va="top", linespacing=1.6)
+
+    ax = fig.add_axes([0.195, 0.368, 0.715, 0.268])
+    ax.set_facecolor(BG)
+    x = range(len(g)); w = 0.36
+    ax.bar([i - w / 2 - 0.01 for i in x], g["pre"], width=w, color=LANDUSE,
+           label="Pre-war mean, 2017–21")
+    ax.bar([i + w / 2 + 0.01 for i in x], g["now"], width=w, color=FIRE,
+           label="2026")
+    top = g["now"].max()
+    for i, (pre, now, pct) in enumerate(zip(g["pre"], g["now"], g["pct"])):
+        ax.text(i - w / 2 - 0.01, pre + top * 0.035, f"{pre:,.0f}",
+                ha="center", fontsize=11, color=LANDUSE, fontweight="bold")
+        ax.text(i + w / 2 + 0.01, now + top * 0.035, f"{now:,.0f}",
+                ha="center", fontsize=11, color=FIRE, fontweight="bold")
+        # The change sits above its own pair, not under the axis, where it
+        # used to land on the zone labels.
+        ax.text(i + w / 2 + 0.01, now + top * 0.125, f"{pct:+,.0f}%",
+                ha="center", fontsize=14, color=INK, fontweight="bold")
+    ax.set_xticks(list(x)); ax.set_xticklabels(g.index, fontsize=10.5,
+                                               color=INK2, linespacing=1.3)
+    ax.set_ylim(0, top * 1.30)
+    ax.grid(True, axis="y", color=GRID, lw=0.9); ax.set_axisbelow(True)
+    for sp in ("top", "right", "left"):
+        ax.spines[sp].set_visible(False)
+    ax.spines["bottom"].set_color(GRID)
+    ax.tick_params(axis="y", colors=INK2, labelsize=10)
+    ax.tick_params(axis="x", length=0, pad=8)
+    ax.set_ylabel("fire detections in the window", color=INK2, fontsize=10.5)
+    # Legend sits in the gap between the body copy and the plot frame, so
+    # it cannot land on either.
+    ax.legend(frameon=False, fontsize=10.5, loc="lower center", ncol=2,
+              labelcolor=INK2, bbox_to_anchor=(0.5, 1.045),
+              handlelength=1.1, handleheight=1.1, columnspacing=2.2)
+
+    card(fig, 0.065, 0.100, 0.87, 0.158)
+    fig.text(0.095, 0.240, "AND WHAT A SATELLITE CANNOT SEE", fontsize=10.5,
+             fontweight="bold", color=ACCENT, va="top")
+    fig.text(0.095, 0.208,
+             "VIIRS flags fires of roughly a hundred square metres and up.\n"
+             "A tank engine is about one square metre. Vehicle movement —\n"
+             "massed or dispersed — is invisible to this instrument.",
+             fontsize=12.0, color=INK, va="top", linespacing=1.52)
+    fig.text(0.095, 0.134,
+             "So no thermal series can measure whether armour stopped moving "
+             "in columns.",
+             fontsize=11.2, color=INK2, va="top")
+    save(fig, "73_thermal_updown.png")
 
 if __name__ == "__main__":
     sk = model_skill()
@@ -427,3 +611,9 @@ if __name__ == "__main__":
     slide_rule(sk)
     slide_result(t)
     slide_verdict(t)
+    d = decline_data()
+    print(f"\nlike-for-like: pre-war {d['nat_pre']:,.0f} -> 2026 "
+          f"{d['nat_now']:,.0f} "
+          f"({100*(d['nat_now']/d['nat_pre']-1):+.0f}%)")
+    slide_season(d)
+    slide_updown(d)

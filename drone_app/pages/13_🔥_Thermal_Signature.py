@@ -134,6 +134,39 @@ def scored_table() -> pd.DataFrame | None:
     return out.reset_index(drop=True)
 
 
+FRONT_ZONE = {"Donetsk", "Luhansk", "Zaporizhzhia", "Kherson", "Kharkiv",
+              "Autonomous Republic of Crimea", "Sevastopol"}
+WEST_ZONE = {"Lviv", "Volyn", "Zakarpattia", "Ivano-Frankivsk", "Ternopil",
+             "Rivne", "Chernivtsi", "Khmelnytskyi"}
+
+
+def decline_table() -> pd.DataFrame | None:
+    """Wartime vs pre-war detections, like for like, by war exposure."""
+    if not (SCORED.exists() and BASELINE.exists()):
+        return None
+    wk = pd.read_csv(SCORED)
+    base = pd.read_csv(BASELINE)
+    weeks = sorted(wk["week"].unique())
+    now = wk.groupby("oblast")["detections"].sum()
+    pre = base[base["week"].isin(weeks)].groupby("oblast")["baseline_mean"].sum()
+    t = pd.concat([pre.rename("pre"), now.rename("now")], axis=1).fillna(0.0)
+
+    def zone(o):
+        return ("Front line and occupied" if o in FRONT_ZONE
+                else "Western rear" if o in WEST_ZONE else "Centre")
+    t["zone"] = [zone(o) for o in t.index]
+    g = t.groupby("zone")[["pre", "now"]].sum()
+    g.loc["National"] = g.sum()
+    g["change"] = (100 * (g["now"] / g["pre"] - 1)).round(0)
+    g = g.reindex(["Front line and occupied", "Centre", "Western rear",
+                   "National"])
+    return pd.DataFrame({
+        "Zone": g.index,
+        "Pre-war mean (2017–21)": g["pre"].round(0).astype(int),
+        "2026": g["now"].round(0).astype(int),
+        "Change": [f"{v:+,.0f}%" for v in g["change"]]})
+
+
 _sc = scored_table()
 if _sc is not None and not _sc.empty:
     _test = _sc[_sc["Signal"].str.contains("night-only")]
@@ -178,18 +211,18 @@ if _sc is not None and not _sc.empty:
         st.markdown(
             "| falsifier | threshold | measured | outcome |\n"
             "|---|---|---|---|\n"
-            "| Excess is land use, not war | pre-war r > 0.5 | **0.348** | "
+            "| Excess is land use, not war | pre-war r > 0.5 | **0.377** | "
             "**passed** — the corrections did their job |\n"
-            "| Same test on the *raw* count | pre-war r > 0.5 | **0.650** | "
+            "| Same test on the *raw* count | pre-war r > 0.5 | **0.654** | "
             "**fired** — the uncorrected count is land use |\n"
-            "| Excess ranks no better than population | pop ≥ 0.462 | "
+            "| Excess ranks no better than population | pop ≥ 0.468 | "
             "**0.210** | **passed** — excess beats population |\n"
             "| Night-only is a filter artefact | rankings diverge | "
-            "**gap 0.102** | **fired, partially** |\n\n"
-            "The last one is the one to sit with. Night-only scores 0.462 "
-            "and all-hours scores 0.564; the two rankings still agree with "
-            "each other at 0.878, so the filter is not inventing a signal — "
-            "but a 0.10 swing in skill from one defensible filter choice "
+            "**gap 0.085** | **fired, partially** |\n\n"
+            "The last one is the one to sit with. Night-only scores 0.468 "
+            "and all-hours scores 0.554; the two rankings still agree with "
+            "each other at 0.897, so the filter is not inventing a signal — "
+            "but a 0.09 swing in skill from one defensible filter choice "
             "means the headline number is not stable to a decision made on "
             "reasoning rather than data. Both are below 0.60, so the verdict "
             "is unchanged either way."
@@ -197,13 +230,48 @@ if _sc is not None and not _sc.empty:
         st.markdown(
             "**A fifth finding, not predicted in advance.** The model's "
             "worst flaw is its distance bias. Thermal excess correlates with "
-            "distance from the border at **−0.517**; actual strikes "
+            "distance from the border at **−0.518**; actual strikes "
             "correlate at **−0.883**. The thermal signal has a *weaker* "
             "distance gradient than the strikes it would have to correct — "
             "so even at a low blend weight it would have pulled the "
             "allocation the wrong way on the exact error it was recruited "
             "to fix."
         )
+
+    with st.expander("\"Has the heat signature collapsed since the "
+                     "invasion?\" — no, it rose 353%"):
+        dec = decline_table()
+        if dec is not None:
+            st.markdown(
+                "Same weeks of the year, night-only, industrial pixels "
+                "masked, and the **same satellite** (Suomi-NPP) on both "
+                "sides — so none of the change is extra platforms coming "
+                "online."
+            )
+            st.dataframe(dec, use_container_width=True, hide_index=True)
+            st.markdown(
+                "**Why it looks like a collapse.** The raw pull logs really "
+                "do show ~11,800 detections in five days of April 2017 "
+                "against ~3,400 in five days of May 2026 — but that sets a "
+                "peak against a trough. Ukraine's fire year has two huge "
+                "spikes, spring stubble burning and harvest burning. The "
+                "scored window sits in the gap between them and holds about "
+                "**7%** of a normal year's fires; the April peak alone holds "
+                "**20%**. That is the whole reason the method uses a "
+                "per-week seasonal baseline.\n\n"
+                "**What a thermal satellite cannot see.** VIIRS flags fires "
+                "of roughly a hundred square metres and up. A tank engine is "
+                "about one square metre. Massed or dispersed, moving or "
+                "parked, **armour is invisible to this instrument** — so no "
+                "FIRMS series can measure how vehicles are being used, in "
+                "either direction.\n\n"
+                "**Caveat.** Lviv, Volyn and Rivne have pre-war bases of "
+                "11–13 detections over these ten weeks, so their individual "
+                "multipliers are very noisy. The zone totals are stable; the "
+                "per-oblast ratios are not."
+            )
+        else:
+            st.caption("Needs firms_baseline.csv and firms_scored_window.csv.")
 
     with st.expander("What this does not say"):
         st.markdown(

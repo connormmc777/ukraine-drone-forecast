@@ -415,15 +415,40 @@ def weekly_by_oblast(df: pd.DataFrame, night_only: bool = True,
     return g
 
 
-def seasonal_baseline(prewar_weekly: pd.DataFrame) -> pd.DataFrame:
+def seasonal_baseline(prewar_weekly: pd.DataFrame,
+                      n_years: int | None = None) -> pd.DataFrame:
     """Mean and sd of the pre-war count, per oblast per week-of-year.
+
+    THE ZERO-WEEK TRAP. An oblast-week with no detections produces no row
+    at all upstream, so a plain .mean() averages only over the years that
+    happened to have a fire. A week that ran [40, 0, 0, 0, 0] across five
+    years came out as 40, not 8 -- the baseline was inflated 1.22x overall,
+    and only 18% of oblast-weeks had data in all five years. An inflated
+    baseline deflates every excess figure computed against it, which is
+    exactly how you manufacture a phantom 'wartime decline'.
+
+    The denominator is therefore the number of years PULLED, not the number
+    with a fire in them, and the sd is taken over the zero-filled vector.
 
     The sd is kept so the page can express excess in standard deviations as
     well as in raw counts -- a +20 excess means something different in
     Donetsk in April than in Volyn in January."""
-    return (prewar_weekly.groupby(["oblast", "week"])["detections"]
-            .agg(baseline_mean="mean", baseline_sd="std", baseline_years="size")
-            .reset_index())
+    if n_years is None:
+        n_years = int(prewar_weekly["year"].nunique())
+    n_years = max(int(n_years), 1)
+    g = (prewar_weekly.groupby(["oblast", "week"])["detections"]
+         .agg(total="sum", sumsq=lambda x: float((x.astype(float) ** 2).sum()),
+              years_with_fire="size")
+         .reset_index())
+    g["baseline_mean"] = g["total"] / n_years
+    if n_years > 1:
+        var = (g["sumsq"] - n_years * g["baseline_mean"] ** 2) / (n_years - 1)
+        g["baseline_sd"] = np.sqrt(var.clip(lower=0.0))
+    else:
+        g["baseline_sd"] = np.nan
+    g["baseline_years"] = n_years
+    return g[["oblast", "week", "baseline_mean", "baseline_sd",
+              "baseline_years", "years_with_fire"]]
 
 
 def excess(war_weekly: pd.DataFrame, baseline: pd.DataFrame) -> pd.DataFrame:

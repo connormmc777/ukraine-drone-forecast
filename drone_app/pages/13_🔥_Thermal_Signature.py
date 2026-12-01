@@ -140,6 +140,93 @@ WEST_ZONE = {"Lviv", "Volyn", "Zakarpattia", "Ivano-Frankivsk", "Ternopil",
              "Rivne", "Chernivtsi", "Khmelnytskyi"}
 
 
+def temporal_table() -> tuple[pd.DataFrame, pd.DataFrame] | None:
+    """Does thermal excess track strikes OVER TIME, with geography removed?
+
+    Sections 5-9 tested whether excess ranks OBLASTS. This tests whether it
+    tracks strikes WEEK TO WEEK -- a different question, and the one that
+    "before / during / after" is really asking.
+
+    THE TRUNCATION TRAP, and why the full-weeks row is the honest one:
+    observations.csv ends 2026-07-07, two days into ISO week 28. That week
+    pairs a near-empty strike count against a full week of thermal data and
+    acts as a single leverage point. Including it yields +0.212, which could
+    be written up as a faint positive. Dropping it yields -0.083. Any
+    temporal claim from this panel MUST state which weeks it used.
+    """
+    if not (SCORED.exists() and OBS.exists()):
+        return None
+    try:
+        from scipy.stats import spearmanr
+    except ImportError:
+        # p-values need scipy; the rest of the page does not. Degrade,
+        # do not take the page down over one expander.
+        return None
+
+    wk = pd.read_csv(SCORED)
+    obs = pd.read_csv(OBS, parse_dates=["observation_date"])
+    obs["week"] = obs["observation_date"].dt.isocalendar().week.astype(int)
+    days = obs.groupby("week")["observation_date"].nunique()
+    full = set(days[days >= 6].index)          # 6-7 observed days = usable
+    ow = (obs.groupby(["oblast", "week"])["observed_drones"]
+          .sum().reset_index())
+    m = wk.merge(ow, on=["oblast", "week"], how="inner")
+    if m.empty:
+        return None
+
+    rows = []
+
+    def nat(frame, label, geo):
+        n = (frame.groupby("week")
+             .agg(exc=("excess", "sum"), obs=("observed_drones", "sum"))
+             .reset_index())
+        if len(n) < 4:
+            return
+        r = spearmanr(n["exc"], n["obs"])
+        rows.append({"test": label, "geography": geo,
+                     "Spearman": round(float(r.statistic), 3),
+                     "p": round(float(r.pvalue), 3), "n": len(n)})
+
+    nat(m, "National weekly series, all weeks", "collapsed")
+    nat(m[m["week"].isin(full)],
+        "National weekly series, full weeks only", "collapsed")
+
+    w = m.copy()
+    for col, new in (("excess", "e"), ("observed_drones", "o")):
+        w[new] = w[col] - w.groupby("oblast")[col].transform("mean")
+    r = spearmanr(w["e"], w["o"])
+    rows.append({"test": "Within-oblast (oblast means removed)",
+                 "geography": "removed",
+                 "Spearman": round(float(r.statistic), 3),
+                 "p": round(float(r.pvalue), 3), "n": len(w)})
+    for new in ("e", "o"):
+        w[new + "2"] = w[new] - w.groupby("week")[new].transform("mean")
+    r = spearmanr(w["e2"], w["o2"])
+    rows.append({"test": "Two-way demeaned (oblast + week)",
+                 "geography": "removed",
+                 "Spearman": round(float(r.statistic), 3),
+                 "p": round(float(r.pvalue), 3), "n": len(w)})
+
+    # Lag structure. Fires FOLLOW strikes, so a real signal should
+    # strengthen at positive lag. If it strengthens at negative lag,
+    # that is noise -- effects do not precede causes.
+    n = (m[m["week"].isin(full)].groupby("week")
+         .agg(exc=("excess", "sum"), obs=("observed_drones", "sum"))
+         .reset_index())
+    lags = []
+    for L in (-2, -1, 0, 1, 2):
+        d = pd.DataFrame({"x": n["exc"], "y": n["obs"].shift(-L)}).dropna()
+        if len(d) > 3:
+            r = spearmanr(d["x"], d["y"])
+            lags.append({"lag (weeks)": L,
+                         "meaning": ("fires lead strikes" if L < 0
+                                     else "same week" if L == 0
+                                     else "fires lag strikes"),
+                         "Spearman": round(float(r.statistic), 3),
+                         "n": len(d)})
+    return pd.DataFrame(rows), pd.DataFrame(lags)
+
+
 def decline_table() -> pd.DataFrame | None:
     """Wartime vs pre-war detections, like for like, by war exposure."""
     if not (SCORED.exists() and BASELINE.exists()):
@@ -272,6 +359,60 @@ if _sc is not None and not _sc.empty:
             )
         else:
             st.caption("Needs firms_baseline.csv and firms_scored_window.csv.")
+
+    with st.expander("\"Can you track missiles, drones or artillery — "
+                     "before, during, after?\" — no, and here is the test"):
+        st.markdown(
+            "**The weapons themselves are invisible to this instrument, "
+            "for two independent reasons.** VIIRS detection scales as "
+            "area x T^4. Against a 100 m² flaming front at ~1100 K as the "
+            "rough edge of detectability, a tank engine deck at 500 K sits "
+            "at **0.0004x** and a Shahed's piston exhaust at "
+            "**0.0001x** — three to four orders of magnitude down. "
+            "Separately, **dwell**: Suomi-NPP crosses Ukraine about twice a "
+            "day, while a muzzle flash lasts ~30 ms and a cruise missile "
+            "crosses one 375 m pixel in ~1.5 s.\n\n"
+            "The two barriers bind differently, which is the interesting "
+            "part. **Armour and drones fail on brightness** — no revisit "
+            "rate would fix them. **Artillery fails on timing**: a muzzle "
+            "flash is only one order down on brightness, brighter than a "
+            "cruise-missile plume, and is invisible because it lasts 30 "
+            "milliseconds. What FIRMS sees is never the weapon, only the "
+            "**impact fire** it leaves.\n\n"
+            "**So we tested the thing that can be tested**: does thermal "
+            "excess track strikes *over time*, with geography taken out? "
+            "Sections 5–9 only ever tested whether it ranks *oblasts*."
+        )
+        tt = temporal_table()
+        if tt is not None:
+            tests, lags = tt
+            st.dataframe(tests, hide_index=True, use_container_width=True)
+            st.error(
+                "**Remove geography and the signal is zero.** Not weak — "
+                "absent, the sign wandering either side of nil with no "
+                "p-value below 0.45. Note the first two rows: including the "
+                "truncated ISO week 28 (two observed days, against a full "
+                "week of thermal data) gives +0.212, reportable as a faint "
+                "positive. Drop it and that becomes -0.083. The only "
+                "apparent temporal signal here was a truncation artifact."
+            )
+            st.markdown(
+                "**The lag structure agrees.** Fires must *follow* strikes, "
+                "so a real signal should strengthen at positive lag. It does "
+                "the opposite — which is the shape of noise, not causation."
+            )
+            st.dataframe(lags, hide_index=True, use_container_width=True)
+            st.caption(
+                "Nine full weeks from one season, in the low trough of the "
+                "fire year, is a very small temporal sample. This cannot "
+                "rule out a signal a full year would expose; it rules out "
+                "one strong enough to wire in on this evidence. And "
+                "\"after\" does not exist — the war is ongoing, so the "
+                "post-war seasonal normal that would make a third period "
+                "measurable cannot be computed yet."
+            )
+        else:
+            st.caption("Needs firms_scored_window.csv and observations.csv.")
 
     with st.expander("What this does not say"):
         st.markdown(

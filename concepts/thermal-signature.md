@@ -413,6 +413,118 @@ multipliers are not. The occupied-territory caveat from §7 also still
 applies: Luhansk, Crimea and occupied Donetsk and Zaporizhzhia have no
 ground-truth stream at all.
 
+## 11. "Can you track the heat of missiles, drones or artillery — before, during and after?"
+
+Three separate questions hide in this one. Two are answered by physics and
+one by arithmetic, and the third answer is a new negative result.
+
+### 11.1 The weapons themselves: no, and not for want of trying
+
+VIIRS detection is driven by radiance, which scales as area x T^4. Taking a
+100 m^2 flaming front at ~1100 K as the rough edge of 375 m detectability
+(the NOAA ATBD publishes 50%-detection curves against fire area and
+temperature; the edge is a band, not a line, and it moves with view angle
+and background):
+
+| source | area x T^4, relative to the detection edge |
+|---|---|
+| flaming front, 100 m^2 @ 1100 K | 1.00x (the edge) |
+| artillery muzzle flash, 3 m^2 @ 1500 K | 0.10x |
+| cruise-missile plume, 2 m^2 @ 1200 K | 0.028x |
+| tank engine deck, 1 m^2 @ 500 K | 0.0004x |
+| Shahed piston exhaust, 0.02 m^2 @ 800 K | 0.0001x |
+
+And a second, independent barrier: **dwell**. Suomi-NPP crosses Ukraine
+about twice a day. A muzzle flash is hot for ~30 ms; a cruise missile
+crosses a single 375 m pixel in ~1.5 s; a Shahed takes ~6.8 s. Even
+granting infinite sensitivity, the chance the sensor is looking at that
+pixel in that instant is of order 1e-5.
+
+The two barriers bind differently, which is worth stating precisely:
+
+- **Armour and drones fail on brightness.** Three to four orders of
+  magnitude below threshold. No revisit rate would fix it.
+- **Artillery fails on timing.** A muzzle flash is only one order down on
+  brightness — brighter than a cruise-missile plume. It is invisible
+  because it lasts 30 milliseconds, not because it is dim.
+
+This is why the question "are they driving fewer tanks" cannot be put to
+FIRMS in either direction. A burning fuel dump registers; the vehicles
+beside it do not. Launch detection of this kind does exist — SBIRS GEO
+carries a staring sensor specifically for low-signature theatre
+ballistic missiles — but it is a dedicated missile-warning constellation
+in geostationary orbit, not a public land-product feed.
+
+**What FIRMS can see is the consequence**: the impact fire. The burning
+refinery, substation, grain store or apartment block. That is the signal
+Sections 1-10 measure, and all of it is effect, never cause.
+
+### 11.2 "Before and during": already measured, and it rose
+
+Section 10 has this. Like for like, +353% nationally, +457% at the front.
+There is no decline to track.
+
+### 11.3 "Over time": a new test, and it returns nothing
+
+Sections 5-9 tested whether thermal excess ranks **oblasts**. It scored
+0.468 and failed. It never tested whether thermal excess tracks strikes
+**over time** — a different question, and the one "before, during, after"
+is really asking. Run on the same 122 oblast-week panel:
+
+| test | geography | Spearman | p | n |
+|---|---|---|---|---|
+| oblast ranking (Section 9) | in | 0.468 | — | 20 oblasts |
+| national weekly series, weeks 19-28 | collapsed | +0.212 | 0.56 | 10 weeks |
+| **national weekly series, full weeks 19-27** | collapsed | **-0.083** | 0.83 | 9 weeks |
+| within-oblast, oblast means removed | removed | +0.066 | 0.47 | 122 |
+| two-way demeaned (oblast + week) | removed | +0.041 | 0.66 | 122 |
+
+(Restricting the within-oblast test to full weeks only moves it to -0.072,
+p=0.45, n=113. Both sides of nil, neither significant: that is the point.)
+
+**Remove geography and the signal is zero.** Not weak — absent, with the
+sign wandering either side of nil and no p-value below 0.45.
+
+Note the second and third rows. Including ISO week 28 gives +0.212, which
+one could report as a faint positive. Week 28 holds **two days** of
+observations (the file ends 2026-07-07), so it pairs a near-empty strike
+count with a full week of thermal data and lands as a single leverage
+point. Drop it and +0.212 becomes **-0.083**. The only apparent temporal
+signal in this dataset was a truncation artifact — the same class of
+error as the zero-week trap in Section 10, found the same way, by asking
+what the comparison was actually made of.
+
+The lag structure says the same thing. Fires must *follow* strikes, so a
+real signal should strengthen at positive lag. It does the opposite:
+lag +1 scores -0.333, lag -1 scores +0.333. That is the shape of noise,
+not of causation.
+
+**Why this matters more than the spatial failure.** Section 9's finding
+was that the apparent skill was static geography. This is the other half:
+once that geography is removed, nothing remains. The spatial test failed
+because it was measuring the map; the temporal test fails because there
+was never anything else. Both halves had to be checked, and only this one
+closes the question.
+
+**Caveat, stated plainly.** Nine weeks is a very small temporal sample
+from a single season, in the low trough of the fire year (Section 10).
+This result cannot rule out a temporal signal that a full year, or a
+higher-intensity window, would expose. It does rule out one strong enough
+to have been worth wiring in on this evidence — which was the decision in
+front of me.
+
+### 11.4 "After": there is no after
+
+The war is ongoing as of 2026-12-01. The third period does not exist yet,
+and the baseline that would make it measurable — a post-war seasonal
+normal — cannot be computed until several post-war fire years have run.
+The honest answer is that this is a two-period comparison that will
+become a three-period one, and the pipeline is built to extend.
+
+Reproduce: `drone_app/firms_ingest.py` for the panel; the temporal figures
+recompute from `firms_scored_window.csv` and `observations.csv` with no
+API key.
+
 ---
 
 *Method: bounded arithmetic, and a threshold published before the result.
